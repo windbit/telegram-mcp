@@ -668,6 +668,12 @@ From an MCP client configuration, you can pass roots via `env` or as arguments a
 }
 ```
 
+## Finding recently active dialogs
+
+**`list_chats` and `get_chats` return `last_message_id` and `last_message_at` when Telegram includes a dated top message in the dialog response.** The timestamp is ISO 8601 in UTC. The list includes metadata only, not message text or captions. Both fields are omitted when the top message is unavailable.
+
+Compare `last_message_at` with the scan cutoff, then read the matching chats with `list_messages`. For a complete scan, paginate `get_chats`; a bounded `list_chats` result is not a complete inventory. Do not stop at the first older dialog because pinned chats can appear first. This detects new messages, not edits to older ones: revisit open threads separately.
+
 ## Chat Access Privacy (Allowlist)
 
 To restrict AI agents or MCP clients to specific chats only (preventing access to all private or corporate conversations), configure `TELEGRAM_ALLOWED_CHAT_IDS`:

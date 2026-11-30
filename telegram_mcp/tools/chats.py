@@ -2,8 +2,10 @@
 
 import secrets
 import struct
+from datetime import timezone
 
 from telethon.errors import BotMethodInvalidError
+from telethon.tl.custom.dialog import Dialog
 from telethon.tl.tlobject import TLObject, TLRequest
 
 from telegram_mcp.runtime import *
@@ -154,11 +156,22 @@ class CreateForumTopicRequest(TLRequest):
         )
 
 
+def _dialog_activity(dialog: Dialog) -> dict[str, int | str]:
+    message = getattr(dialog, "message", None)
+    message_date = getattr(message, "date", None)
+    if message_date is None:
+        return {}
+    return {
+        "last_message_id": message.id,
+        "last_message_at": message_date.astimezone(timezone.utc).isoformat(),
+    }
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Chats", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
 async def get_chats(account: str = None, page: int = 1, page_size: int = 20) -> str:
     """
-    Get a paginated list of chats.
+    Get a paginated list of chats with the last message ID and UTC timestamp when available.
     Args:
         page: Page number (1-indexed).
         page_size: Number of chats per page.
@@ -187,6 +200,7 @@ async def get_chats(account: str = None, page: int = 1, page_size: int = 20) -> 
                 {
                     "chat_id": get_marked_id(entity),
                     "title": sanitize_name(title),
+                    **_dialog_activity(dialog),
                 }
             )
         return format_tool_result(records)
@@ -614,7 +628,7 @@ async def list_chats(
     account: str = None,
 ) -> str:
     """
-    List available chats with metadata.
+    List chats with metadata, including the last message ID and UTC timestamp when available.
 
     Args:
         chat_type: Filter by chat type ('user', 'group', 'channel', or None for all)
@@ -657,8 +671,7 @@ async def list_chats(
             if archived is not None and bool(getattr(dialog, "archived", False)) != archived:
                 continue
 
-            # Build chat record
-            record = {"chat_id": get_marked_id(entity)}
+            record = {"chat_id": get_marked_id(entity), **_dialog_activity(dialog)}
 
             if hasattr(entity, "title"):
                 record["title"] = sanitize_name(entity.title)
