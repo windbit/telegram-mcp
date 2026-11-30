@@ -1,11 +1,12 @@
 """Unit tests for TELEGRAM_ALLOWED_CHAT_IDS per-chat privacy allowlist (Issue #212)."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Optional, Union
 
 import pytest
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import Channel, Chat, Message, MessageEmpty, PeerUser, User
 
 import main
 from telegram_mcp import runtime
@@ -284,6 +285,41 @@ async def test_get_chats_filters_dialogs_before_pagination(monkeypatch):
     assert len(parsed) == 1
     assert parsed[0]["chat_id"] == 111
     assert parsed[0]["title"] == "Tech Support"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [chats.list_chats, chats.get_chats], ids=["list", "paginated"])
+async def test_dialog_inventory_exposes_activity_without_message_text(monkeypatch, tool):
+    recent = FakeDialog(User(id=111, first_name="Recent"), archived=True)
+    recent.message = Message(
+        id=41,
+        peer_id=PeerUser(111),
+        date=datetime(2026, 11, 30, 11, tzinfo=timezone(timedelta(hours=3))),
+        message="Unshared message body",
+    )
+    empty = FakeDialog(User(id=222, first_name="No history"))
+    unavailable = FakeDialog(User(id=333, first_name="Unavailable message"))
+    unavailable.message = MessageEmpty(id=42, peer_id=PeerUser(333))
+    hidden = FakeDialog(User(id=444, first_name="Hidden"))
+    hidden.message = recent.message
+    client = FakeAllowlistClient(dialogs=[recent, empty, unavailable, hidden])
+
+    async def connected(_client):
+        pass
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "ensure_connected", connected)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "111,222,333")
+
+    response = await tool()
+    records = {record["chat_id"]: record for record in json.loads(response)["results"]}
+
+    assert set(records) == {111, 222, 333}
+    assert records[111]["last_message_id"] == 41
+    assert records[111]["last_message_at"] == "2026-11-30T08:00:00+00:00"
+    for chat_id in (222, 333):
+        assert {"last_message_id", "last_message_at"}.isdisjoint(records[chat_id])
+    assert "Unshared message body" not in response
 
 
 # ==============================================================================
