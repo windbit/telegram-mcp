@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import json
+from pathlib import Path
 import sqlite3
 import sys
 from typing import Iterable, Literal, cast
@@ -31,6 +33,10 @@ except UnsafeInstallationError as exc:  # pragma: no cover - startup guard
 
 from telegram_mcp.runner import _connect_authorized_client  # noqa: E402
 import telegram_mcp.tools  # noqa: F401,E402 - registers MCP tools via decorators
+
+
+LONG_POLL_SECONDS = 25
+TELEGRAM_READ_SECONDS = 20
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -120,6 +126,52 @@ def _build_app():
 
     async def root(request):  # noqa: ARG001
         return PlainTextResponse("telegram-mcp streamable-http endpoint: /mcp\n")
+
+    subscription_path = os.getenv("TELEGRAM_REPLY_SUBSCRIPTIONS_FILE")
+    if subscription_path:
+        if not os.getenv("MCP_AUTH_TOKEN"):
+            raise RuntimeError("Reply subscriptions require HTTP authentication")
+        from telegram_mcp.team_replies import ReplyArrival, ReplySubscription, read_reply_page
+        from telethon import events as telegram_events
+        subscriptions = {}
+        for entry in json.loads(Path(subscription_path).read_text()):
+            subscription = ReplySubscription(**{**entry, "allowed_sender_ids": tuple(entry["allowed_sender_ids"])})
+            if subscription.key in subscriptions or subscription.account not in _runtime.clients:
+                raise ValueError("Invalid or duplicate reply subscription")
+            subscriptions[subscription.key] = subscription
+        # Telegram updates wake long-poll; timeout reads recover missed updates.
+        arrivals = {key: ReplyArrival() for key in subscriptions}
+        for key, subscription in subscriptions.items():
+            _runtime.get_client(subscription.account).add_event_handler(
+                arrivals[key].on_message, telegram_events.NewMessage(chats=[subscription.chat_id]))
+
+        async def thread_events(request):
+            key = request.query_params.get("key")
+            subscription = subscriptions.get(key)
+            if subscription is None:
+                return JSONResponse({"error": "subscription-not-found"}, status_code=404)
+            try:
+                after = max(int(request.query_params.get("after", "0")), subscription.after_message_id)
+            except ValueError:
+                return JSONResponse({"error": "invalid-cursor"}, status_code=400)
+            arrival = arrivals[key]
+            if arrival.seen and arrival.seen <= after:
+                arrival.ready.clear()
+                try:
+                    await asyncio.wait_for(arrival.ready.wait(), timeout=LONG_POLL_SECONDS)
+                except TimeoutError:
+                    # Recover updates missed during a Telegram disconnect.
+                    pass
+            client = _runtime.get_client(subscription.account)
+            try:
+                page = await asyncio.wait_for(read_reply_page(client, subscription, after), timeout=TELEGRAM_READ_SECONDS)
+            except (TimeoutError, OSError):
+                return JSONResponse({"error": "telegram-unavailable"}, status_code=503)
+            # A full page must drain before waiting for another Telegram update.
+            arrival.seen = max(arrival.seen, page["cursor"] + (1 if page.pop("more") else 0))
+            return JSONResponse(page, headers={"Cache-Control": "no-store"})
+
+        app.routes.append(Route("/thread-events", thread_events, methods=["GET"]))
 
     app.routes.append(Route("/healthz", healthz, methods=["GET"]))
     app.routes.append(Route("/", root, methods=["GET"]))
