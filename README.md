@@ -36,6 +36,7 @@ Message sent successfully:
 - [File Path Security](#file-path-security)
 - [Chat Access Privacy (Allowlist)](#chat-access-privacy-allowlist)
 - [Docker](#docker)
+- [Platform services](PLATFORM.md)
 - [Development](#development)
 - [Security Notes](#security-notes)
 - [Troubleshooting](#troubleshooting)
