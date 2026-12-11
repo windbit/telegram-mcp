@@ -12,6 +12,7 @@ def main() -> None:
     args = parser.parse_args()
     os.environ["TELEGRAM_PLATFORM_MODE"] = args.mode
     os.environ.setdefault("XDG_STATE_HOME", "/tmp")
+    os.environ.setdefault("TELEGRAM_TRANSCRIPT_CACHE_DIR", "/tmp/telegram-mcp/transcripts")
     try:
         int(os.environ["TELEGRAM_API_ID"])
         if not os.environ["TELEGRAM_API_HASH"]:

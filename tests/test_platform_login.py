@@ -28,8 +28,11 @@ class FakeQR:
         self.refreshes = 0
         self.expire_once = False
         self.refreshed = asyncio.Event()
+        self.failure = None
 
     async def wait(self):
+        if self.failure is not None:
+            raise self.failure
         if self.expire_once:
             self.expire_once = False
             raise asyncio.TimeoutError
@@ -54,6 +57,7 @@ class FakeClient:
         self.qr = FakeQR()
         self.handlers = []
         self.disconnected = False
+        self.closed = asyncio.Event()
         self.authorized = True
         self.connect_error = None
         self.phone_error = None
@@ -67,6 +71,7 @@ class FakeClient:
 
     async def disconnect(self):
         self.disconnected = True
+        self.closed.set()
 
     async def qr_login(self):
         return self.qr
@@ -234,6 +239,33 @@ async def test_unreachable_dc_produces_safe_failed_state(login_http, telegram, f
         assert "private DC payload" not in caplog.text
 
 
+async def test_unexpected_background_provider_failure_does_not_log_credentials(
+    login_http, telegram, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    telegram.qr.failure = RuntimeError("private-provider-session")
+    async with login_http() as client:
+        initial = await begin(client)
+        await telegram.closed.wait()
+        response = await client.get(f"/login/{initial['attemptId']}")
+        assert response.json() == {"step": "failed", "reason": "telegram_unreachable"}
+        assert "private-provider-session" not in caplog.text
+
+
+async def test_login_connection_deadline_releases_stalled_client(
+    login_http, telegram, monkeypatch
+):
+    async def stalled_connect():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(telegram, "connect", stalled_connect)
+    monkeypatch.setattr(login, "CONNECT_TIMEOUT_SECONDS", 0.01)
+    async with login_http() as client:
+        response = await asyncio.wait_for(client.post("/login", json={}), 1)
+        assert response.json()["reason"] == "telegram_unreachable"
+        assert telegram.disconnected
+
+
 @pytest.mark.parametrize(
     ("exception", "step", "error"),
     [
@@ -288,6 +320,21 @@ async def test_session_check_disconnects_immediately(login_http, telegram, autho
             assert response.json() == {"error": "session_revoked"}
         assert telegram.disconnected
         assert "private-session-string" not in caplog.text
+
+
+@pytest.mark.parametrize("session", ["invalid-session", "1AAAA", "1!!!!"])
+async def test_malformed_string_session_is_a_safe_revoked_response(monkeypatch, session, caplog):
+    monkeypatch.setenv("LOGIN_SERVICE_KEY", "login-key")
+    app = login.create_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/check", headers={"Authorization": "Bearer login-key"}, json={"session": session}
+        )
+    assert response.status_code == 401
+    assert response.json() == {"error": "session_revoked"}
+    assert session not in caplog.text
 
 
 async def test_authentication_and_malformed_requests_are_safe(login_http):

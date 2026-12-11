@@ -90,7 +90,8 @@ class LoginService:
                     async with attempt.lock:
                         await self.require_password(attempt)
                     return
-        except NETWORK_ERRORS:
+        except Exception:
+            # Background provider failures must not reach asyncio's traceback logger.
             async with attempt.lock:
                 await self.fail(attempt, "telegram_unreachable")
         finally:

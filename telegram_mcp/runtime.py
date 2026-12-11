@@ -672,6 +672,11 @@ def _discover_accounts() -> dict[str, TelegramClient]:
     Each client is constructed via :func:`_build_client`, which applies any
     matching ``TELEGRAM_PROXY_*`` configuration (optionally per-label).
     """
+    if os.getenv("TELEGRAM_PLATFORM_MODE") == "connection":
+        from telegram_mcp.platform.client import create_client
+
+        return {"default": create_client(os.environ["TELEGRAM_SESSION_STRING"])}
+
     accounts: dict[str, TelegramClient] = {}
 
     prefix_str = "TELEGRAM_SESSION_STRING_"
@@ -866,7 +871,10 @@ console_handler.setLevel(logging.ERROR)  # Set to ERROR for production, INFO for
 # top-level main.py, even though runtime code now lives inside telegram_mcp/.
 package_dir = os.path.dirname(os.path.abspath(__file__))
 script_dir = PROJECT_ROOT
-log_file_path = os.path.join(script_dir, "mcp_errors.log")
+log_file_path = os.path.join(
+    tempfile.gettempdir() if os.getenv("TELEGRAM_PLATFORM_MODE") else script_dir,
+    "mcp_errors.log",
+)
 
 try:
     file_handler = logging.FileHandler(log_file_path, mode="a", encoding="utf-8")  # Append mode

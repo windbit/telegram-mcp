@@ -288,6 +288,11 @@ async def download_media(
         if not msg or not msg.media:
             return "No media found in the specified message."
 
+        if os.getenv("MEDIA_DIR"):
+            from telegram_mcp.platform.media import download_media as platform_download
+
+            return await platform_download(cl, msg, MAX_FILE_BYTES["download_media"])
+
         limit = MAX_FILE_BYTES["download_media"]
         declared_size = _known_media_size(msg)
         if declared_size is not None and declared_size > limit:
