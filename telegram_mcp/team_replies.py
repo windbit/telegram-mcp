@@ -63,6 +63,7 @@ async def read_reply_page(client, subscription: ReplySubscription, after: int) -
         events.append({"seq": message.id, "message_id": message.id, "reply": {
             "chatId": subscription.chat_id, "messageId": message.id,
             "senderId": message.sender_id, "threadId": topic,
+            "date": message.date.isoformat(),
             "text": message.message[:TEXT_LIMIT],
             "replyTo": {"chatId": subscription.chat_id, "messageId": original.id,
                         "senderId": original.sender_id, "text": (original.message or "")[:TEXT_LIMIT]},
