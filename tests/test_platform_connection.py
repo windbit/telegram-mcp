@@ -288,13 +288,8 @@ async def test_revocation_reports_once_with_retry_and_fails_readiness(
         assert "connection-key" not in caplog.text
 
 
-async def test_platform_download_returns_marker_without_root_negotiation(
-    tmp_path, monkeypatch, telegram
-):
-    from telegram_mcp import runtime
-    from telegram_mcp.tools import media
-
-    message = types.Message(
+def document_message():
+    return types.Message(
         id=7,
         peer_id=types.PeerUser(123),
         date=datetime.now(timezone.utc),
@@ -313,6 +308,15 @@ async def test_platform_download_returns_marker_without_root_negotiation(
         ),
     )
 
+
+async def test_platform_download_returns_marker_without_root_negotiation(
+    tmp_path, monkeypatch, telegram
+):
+    from telegram_mcp import runtime
+    from telegram_mcp.tools import media
+
+    message = document_message()
+
     async def get_entity(client, chat):
         return types.User(id=123)
 
@@ -321,7 +325,7 @@ async def test_platform_download_returns_marker_without_root_negotiation(
 
     async def download(client, message, file, progress_callback):
         file.write(b"pdf")
-        progress_callback(3, 3)
+        await progress_callback(3, 3)
         return file
 
     telegram[1].connected = True
@@ -340,6 +344,41 @@ async def test_platform_download_returns_marker_without_root_negotiation(
     assert len(files) == 1
     assert files[0].read_bytes() == b"pdf"
     assert result.split("agentek-file://")[1].splitlines()[0] == files[0].name
+
+
+@pytest.mark.parametrize("payload", [b"pdf", b"x" * 17])
+async def test_streaming_download_enforces_budget_and_removes_oversized_staging(
+    tmp_path, monkeypatch, payload
+):
+    from telegram_mcp.platform.media import download_media
+
+    monkeypatch.setenv("MEDIA_DIR", str(tmp_path))
+    monkeypatch.setenv("MEDIA_MAX_BYTES", "16")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    older = nested / "older.pdf"
+    older.write_bytes(b"x" * 12)
+    newer = tmp_path / "newer.pdf"
+    newer.write_bytes(b"pdf")
+
+    class DownloadClient:
+        async def download_media(self, message, file, progress_callback):
+            file.write(payload)
+            file.flush()
+            await progress_callback(len(payload), None)
+            assert not older.exists()
+            assert sum(path.stat().st_size for path in tmp_path.rglob("*") if path.is_file()) <= 16
+            return file
+
+    response = await download_media(DownloadClient(), document_message(), 20)
+    if len(payload) > 16:
+        assert "exceeds" in response
+        assert older.exists()
+        assert not list(tmp_path.glob(".download-*"))
+    else:
+        assert "agentek-file://" in response
+        assert not older.exists()
+    assert newer.exists()
 
 
 async def test_single_account_discovery_ignores_other_sessions(monkeypatch, telegram):
