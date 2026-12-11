@@ -125,6 +125,34 @@ async def test_background_dialog_warmup_does_not_block_readiness(connection_http
         assert (await client.get("/readyz")).status_code == 200
 
 
+@pytest.mark.parametrize("state", ["not_ready", "session_revoked"])
+async def test_unavailable_connection_rejects_mcp_after_authentication(
+    connection_http, telegram, state
+):
+    async with connection_http() as (client, service, store):
+        if state == "not_ready":
+            telegram[1].connected = False
+        else:
+            service.revoked_reason = "session_revoked"
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        response = await client.post(
+            "/mcp", headers={"Authorization": "Bearer wrong"}, json=payload
+        )
+        assert response.status_code == 401
+        response = await client.post(
+            "/mcp", headers={"Accept": "application/json, text/event-stream"}, json=payload
+        )
+        assert response.status_code == 503
+        assert response.json() == {"error": state}
+        assert (await client.get("/healthz")).status_code == 200
+        ready = await client.get("/readyz", headers={"Authorization": ""})
+        assert ready.status_code == 503
+        assert ready.json() == {"error": state}
+        media = await stage(store, "available.txt", b"file")
+        assert (await client.get(f"/internal/files/{media.path.name}")).content == b"file"
+        assert (await client.post("/internal/logout")).status_code == 204
+
+
 async def test_unsuccessful_telegram_logout_keeps_connection_retryable(connection_http, telegram):
     async with connection_http() as (client, service, store):
         telegram[1].rpc_error = errors.FloodWaitError(None, capture=10)

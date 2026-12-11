@@ -56,6 +56,9 @@ class PlatformMiddleware:
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(value.encode(), self.token):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if path == "/mcp" and self.state is not None and not self.state.ready:
+            code = "session_revoked" if self.state.revoked_reason is not None else "not_ready"
+            return JSONResponse({"error": code}, status_code=503)
         return None
 
 

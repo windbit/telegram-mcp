@@ -52,7 +52,7 @@ A failed attempt contains `reason:"expired"`, `"cancelled"`, or `"telegram_unrea
 | `MEDIA_DIR` | Ephemeral media directory; default `/tmp/media` |
 | `MEDIA_MAX_BYTES` | Media storage budget; default `419430400` bytes |
 
-The service reads the unsuffixed session string as its sole account. `POST /mcp` implements stateless Streamable HTTP. Responses use the MCP protocol without `Mcp-Session-Id`. Dialog-cache warmup runs in the background. Readiness requires a connected, authorized client; an unavailable connection returns `503`.
+The service reads the unsuffixed session string as its sole account. `POST /mcp` implements stateless Streamable HTTP. Responses use the MCP protocol without `Mcp-Session-Id`. Dialog-cache warmup runs in the background. Readiness requires a connected, authorized client. After bearer authentication, `/mcp` rejects unavailable clients with `503 {"error":"not_ready"}` and revoked sessions with `503 {"error":"session_revoked"}`. Health probes, file delivery, and logout retain their own route behavior.
 
 `download_media` stores a file under a random identifier in `MEDIA_DIR` and returns `agentek-file://<fileId>` with its original name and byte size. A supplied `file_path` does not change this destination. Fetch the file with `GET /internal/files/<fileId>` and the service bearer key. The response streams the file with `Content-Type` and attachment `Content-Disposition`, then deletes it after successful delivery. Repeated fetches return `404`. Range requests receive the complete file because delivery consumes it. Storage pressure evicts the oldest files; individual downloads also retain the standalone tool's size limit.
 
