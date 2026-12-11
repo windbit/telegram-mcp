@@ -226,6 +226,122 @@ async def test_abandoned_attempt_disconnects_and_forgets_session(
         assert not telegram.handlers
 
 
+@pytest.mark.parametrize("termination", ["cancelled", "expired"])
+@pytest.mark.parametrize("phase", ["sign_in", "get_me"])
+async def test_termination_interrupts_sign_in_before_it_can_deliver_session(
+    login_http, telegram, monkeypatch, termination, phase
+):
+    clock = {"now": login.time.monotonic()}
+    monkeypatch.setattr(login, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    original = getattr(telegram, phase)
+
+    async def blocked_rpc(**kwargs):
+        entered.set()
+        try:
+            await release.wait()
+            return await original(**kwargs)
+        except asyncio.CancelledError:
+            interrupted.set()
+            raise
+
+    monkeypatch.setattr(telegram, phase, blocked_rpc)
+    async with login_http() as client:
+        initial = await begin(client)
+        path = f"/login/{initial['attemptId']}"
+        await client.post(path + "/phone", json={"phone": "+15551234567"})
+        clock["now"] += 599
+        submission = asyncio.create_task(
+            client.post(path + "/code", json={"code": "private-code"})
+        )
+        await entered.wait()
+        if termination == "expired":
+            clock["now"] += 2
+            terminal_request = asyncio.create_task(client.get(path))
+        else:
+            terminal_request = asyncio.create_task(client.delete(path))
+        try:
+            response = await asyncio.wait_for(asyncio.shield(terminal_request), 0.5)
+            assert response.status_code == (204 if termination == "cancelled" else 200)
+            assert interrupted.is_set()
+            assert telegram.disconnected
+            submitted = await asyncio.wait_for(asyncio.shield(submission), 0.5)
+            assert submitted.json() == {"step": "failed", "reason": termination}
+            assert (await client.get(path)).json() == {"step": "failed", "reason": termination}
+        finally:
+            release.set()
+            await asyncio.gather(submission, terminal_request, return_exceptions=True)
+
+
+async def test_cancelled_sign_in_cannot_deliver_a_late_provider_result(
+    login_http, telegram, monkeypatch
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    async def cancellation_resistant_sign_in(**kwargs):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            interrupted.set()
+            await release.wait()
+
+    monkeypatch.setattr(telegram, "sign_in", cancellation_resistant_sign_in)
+    async with login_http() as client:
+        initial = await begin(client)
+        path = f"/login/{initial['attemptId']}"
+        await client.post(path + "/phone", json={"phone": "+15551234567"})
+        submission = asyncio.create_task(
+            client.post(path + "/code", json={"code": "private-code"})
+        )
+        await entered.wait()
+        try:
+            response = await asyncio.wait_for(client.delete(path), 0.5)
+            assert response.status_code == 204
+            assert interrupted.is_set()
+            assert telegram.disconnected
+            release.set()
+            response = await submission
+            assert response.json() == {"step": "failed", "reason": "cancelled"}
+        finally:
+            release.set()
+            await asyncio.gather(submission, return_exceptions=True)
+
+
+async def test_sign_in_returning_after_ttl_never_delivers_session(
+    login_http, telegram, monkeypatch
+):
+    clock = {"now": login.time.monotonic()}
+    monkeypatch.setattr(login, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_sign_in(**kwargs):
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(telegram, "sign_in", delayed_sign_in)
+    async with login_http() as client:
+        initial = await begin(client)
+        path = f"/login/{initial['attemptId']}"
+        await client.post(path + "/phone", json={"phone": "+15551234567"})
+        clock["now"] += 599
+        submission = asyncio.create_task(
+            client.post(path + "/code", json={"code": "private-code"})
+        )
+        await entered.wait()
+        clock["now"] += 2
+        release.set()
+        response = await submission
+        assert response.json() == {"step": "failed", "reason": "expired"}
+        assert telegram.disconnected
+
+
 @pytest.mark.parametrize(
     "failure", [ConnectionError("private DC payload"), asyncio.TimeoutError()]
 )

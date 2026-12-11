@@ -13,7 +13,7 @@ Both services require `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`. Runtime state i
 
 ## Login API reference
 
-**The login service exchanges a completed Telegram login for a portable session string.** Set `LOGIN_SERVICE_KEY` to the service key. Each attempt owns an in-memory Telethon client and expires after 600 seconds. Expiration and cancellation disconnect the client and remove the attempt; credential-free terminal metadata allows a subsequent poll to report `expired` or `cancelled`.
+**The login service exchanges a completed Telegram login for a portable session string.** Set `LOGIN_SERVICE_KEY` to the service key. Each attempt owns an in-memory Telethon client and expires after 600 seconds. Expiration and cancellation interrupt active RPC operations, disconnect the client, and remove the attempt. Credential-free terminal metadata allows a subsequent poll to report `expired` or `cancelled`.
 
 | Request | Request body | Response |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ any active step -> failed
 
 A `done` result contains `{account, session}`. The service disconnects the client before returning this result and preserves the Telegram authorization. Only one request can consume the session; subsequent requests for the attempt return `404`. The account contains a decimal-string `id` and optional `username`, `firstName`, and `lastName` strings.
 
-A failed attempt contains `reason:"expired"`, `"cancelled"`, or `"telegram_unreachable"`. Initial DC connection and submitted login operations use a 30-second deadline. A session check always disconnects its temporary client. A transient check failure returns `503 {"error":"telegram_unreachable"}`. Passwords, login codes, and session strings belong in request bodies, never in URLs or application logs.
+A failed attempt contains `reason:"expired"`, `"cancelled"`, or `"telegram_unreachable"`. Login operations use the smaller of 30 seconds and the attempt's remaining lifetime. Completion and session delivery both require an active, unexpired attempt. A session check always disconnects its temporary client. A transient check failure returns `503 {"error":"telegram_unreachable"}`. Passwords, login codes, and session strings belong in request bodies, never in URLs or application logs.
 
 ## Connection API reference
 

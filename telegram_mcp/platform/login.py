@@ -1,6 +1,7 @@
 """In-memory QR, phone and two-factor login attempts."""
 
 import asyncio
+import logging
 import os
 import time
 from contextlib import asynccontextmanager, suppress
@@ -35,16 +36,24 @@ from .http import (
 ATTEMPT_TTL_SECONDS = 600
 SWEEP_INTERVAL_SECONDS = 1
 NETWORK_ERRORS = (OSError, asyncio.TimeoutError, errors.RPCError)
+logger = logging.getLogger(__name__)
+
+
+class AttemptTerminated(Exception):
+    pass
 
 
 @dataclass
 class Attempt:
     client: object
     id: str = field(default_factory=lambda: uuid4().hex)
-    created: float = field(default_factory=time.monotonic)
+    created: float = field(default_factory=lambda: time.monotonic())
     result: dict = field(default_factory=lambda: {"step": "qr"})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     qr_task: asyncio.Task | None = None
+    rpc_task: asyncio.Task | None = None
+    terminal_reason: str | None = None
+    terminal_disconnect: asyncio.Task | None = None
     phone: str | None = None
     phone_code_hash: str | None = None
 
@@ -58,13 +67,63 @@ class LoginService:
     async def begin(self) -> dict:
         attempt = Attempt(self.client_factory())
         self.attempts[attempt.id] = attempt
+        qr = await self.run_step(attempt, self.start_qr(attempt))
+        if qr is not None:
+            try:
+                self.update_qr(attempt, qr)
+                attempt.qr_task = asyncio.create_task(self.watch_qr(attempt, qr))
+            except AttemptTerminated:
+                await self.terminate(attempt, attempt.terminal_reason)
+        return {"attemptId": attempt.id, **attempt.result}
+
+    def remaining_seconds(self, attempt: Attempt) -> float:
+        return max(0, attempt.created + ATTEMPT_TTL_SECONDS - time.monotonic())
+
+    def step_timeout(self, attempt: Attempt) -> float:
+        return min(CONNECT_TIMEOUT_SECONDS, self.remaining_seconds(attempt))
+
+    def ensure_active(self, attempt: Attempt) -> None:
+        if attempt.terminal_reason is None and not self.remaining_seconds(attempt):
+            self.mark_terminal(attempt, "expired")
+        if attempt.terminal_reason is not None:
+            raise AttemptTerminated
+
+    def mark_terminal(self, attempt: Attempt, reason: str) -> None:
+        if attempt.terminal_reason is None:
+            attempt.terminal_reason = reason
+        attempt.result = {"step": "failed", "reason": attempt.terminal_reason}
+        attempt.phone = attempt.phone_code_hash = None
+        self.attempts.pop(attempt.id, None)
+        self.failures.setdefault(attempt.id, (time.monotonic(), attempt.terminal_reason))
+        for task in (attempt.rpc_task, attempt.qr_task):
+            if task is not None and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+        if attempt.terminal_disconnect is None:
+            attempt.terminal_disconnect = asyncio.create_task(disconnect(attempt.client))
+            attempt.terminal_disconnect.add_done_callback(self.cleanup_finished)
+
+    def cleanup_finished(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Telegram login cleanup failed.")
+
+    async def terminate(self, attempt: Attempt, reason: str) -> None:
+        self.mark_terminal(attempt, reason)
+        await asyncio.gather(asyncio.shield(attempt.terminal_disconnect), return_exceptions=True)
+
+    async def run_step(self, attempt: Attempt, operation):
+        task = asyncio.create_task(operation)
+        attempt.rpc_task = task
         try:
-            qr = await asyncio.wait_for(self.start_qr(attempt), CONNECT_TIMEOUT_SECONDS)
-            self.update_qr(attempt, qr)
-            attempt.qr_task = asyncio.create_task(self.watch_qr(attempt, qr))
+            self.ensure_active(attempt)
+            return await asyncio.wait_for(task, self.step_timeout(attempt))
+        except (AttemptTerminated, asyncio.CancelledError):
+            if attempt.terminal_reason is None:
+                raise
+            await self.terminate(attempt, attempt.terminal_reason)
         except NETWORK_ERRORS:
             await self.fail(attempt, "telegram_unreachable")
-        return {"attemptId": attempt.id, **attempt.result}
+        finally:
+            attempt.rpc_task = None
 
     async def start_qr(self, attempt: Attempt):
         await attempt.client.connect()
@@ -72,24 +131,29 @@ class LoginService:
 
     async def watch_qr(self, attempt: Attempt, qr) -> None:
         async def scanned(update):
-            if attempt.result["step"] == "qr":
+            if attempt.terminal_reason is None and attempt.result.get("step") == "qr":
                 attempt.result = {"step": "scanned"}
 
         attempt.client.add_event_handler(scanned, events.Raw(types.UpdateLoginToken))
         try:
             while True:
                 try:
-                    await qr.wait()
+                    self.ensure_active(attempt)
+                    await asyncio.wait_for(qr.wait(), self.step_timeout(attempt))
                     async with attempt.lock:
                         await self.complete(attempt)
                     return
                 except asyncio.TimeoutError:
-                    await asyncio.wait_for(qr.recreate(), CONNECT_TIMEOUT_SECONDS)
-                    self.update_qr(attempt, qr)
+                    async with attempt.lock:
+                        self.ensure_active(attempt)
+                        await asyncio.wait_for(qr.recreate(), self.step_timeout(attempt))
+                        self.update_qr(attempt, qr)
                 except errors.SessionPasswordNeededError:
                     async with attempt.lock:
                         await self.require_password(attempt)
                     return
+        except AttemptTerminated:
+            await self.terminate(attempt, attempt.terminal_reason)
         except Exception:
             # Background provider failures must not reach asyncio's traceback logger.
             async with attempt.lock:
@@ -98,6 +162,7 @@ class LoginService:
             attempt.client.remove_event_handler(scanned)
 
     def update_qr(self, attempt: Attempt, qr) -> None:
+        self.ensure_active(attempt)
         expires = qr.expires
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
@@ -108,23 +173,34 @@ class LoginService:
         }
 
     async def require_password(self, attempt: Attempt) -> None:
+        self.ensure_active(attempt)
         attempt.result = {"step": "scanned"}
         password = await asyncio.wait_for(
-            attempt.client(functions.account.GetPasswordRequest()), CONNECT_TIMEOUT_SECONDS
+            attempt.client(functions.account.GetPasswordRequest()), self.step_timeout(attempt)
         )
+        self.ensure_active(attempt)
         attempt.result = {"step": "password"}
         if password.hint:
             attempt.result["hint"] = password.hint
 
     async def complete(self, attempt: Attempt) -> None:
-        user = await asyncio.wait_for(attempt.client.get_me(), CONNECT_TIMEOUT_SECONDS)
+        self.ensure_active(attempt)
+        user = await asyncio.wait_for(attempt.client.get_me(), self.step_timeout(attempt))
+        self.ensure_active(attempt)
         session = StringSession.save(attempt.client.session)
         await disconnect(attempt.client)
+        self.ensure_active(attempt)
         attempt.phone = attempt.phone_code_hash = None
         attempt.result = {"step": "done", "account": account_details(user), "session": session}
 
     async def fail(self, attempt: Attempt, reason: str) -> None:
-        await disconnect(attempt.client)
+        try:
+            self.ensure_active(attempt)
+            await disconnect(attempt.client)
+            self.ensure_active(attempt)
+        except AttemptTerminated:
+            await self.terminate(attempt, attempt.terminal_reason)
+            return
         attempt.phone = attempt.phone_code_hash = None
         attempt.result = {"step": "failed", "reason": reason}
 
@@ -138,16 +214,14 @@ class LoginService:
 
     async def expire(self) -> None:
         now = time.monotonic()
-        for attempt in list(self.attempts.values()):
-            if now - attempt.created < ATTEMPT_TTL_SECONDS:
-                continue
-            async with attempt.lock:
-                if self.attempts.pop(attempt.id, None) is None:
-                    continue
-                await self.stop_qr(attempt)
-                await disconnect(attempt.client)
-                attempt.result = {}
-                self.failures[attempt.id] = (now, "expired")
+        expired = [
+            attempt
+            for attempt in self.attempts.values()
+            if now - attempt.created >= ATTEMPT_TTL_SECONDS
+        ]
+        for attempt in expired:
+            self.mark_terminal(attempt, "expired")
+        await asyncio.gather(*(self.terminate(attempt, "expired") for attempt in expired))
         self.failures = {
             key: value
             for key, value in self.failures.items()
@@ -160,9 +234,10 @@ class LoginService:
             await self.expire()
 
     async def close(self) -> None:
-        for attempt in list(self.attempts.values()):
-            await self.stop_qr(attempt)
-            await disconnect(attempt.client)
+        attempts = list(self.attempts.values())
+        for attempt in attempts:
+            self.mark_terminal(attempt, "cancelled")
+        await asyncio.gather(*(self.terminate(attempt, "cancelled") for attempt in attempts))
         self.attempts.clear()
         self.failures.clear()
 
@@ -172,32 +247,40 @@ class LoginService:
         attempt = self.attempts.get(attempt_id)
         if request.method == "DELETE":
             if attempt is not None:
-                async with attempt.lock:
-                    await self.stop_qr(attempt)
-                    await disconnect(attempt.client)
-                    self.attempts.pop(attempt_id, None)
-                    attempt.result = {}
-                    self.failures[attempt_id] = (time.monotonic(), "cancelled")
+                await self.terminate(attempt, "cancelled")
             return Response(status_code=204)
         if attempt is None:
             failure = self.failures.get(attempt_id)
             if failure is not None:
                 return JSONResponse({"step": "failed", "reason": failure[1]})
             raise RequestError("not_found", 404)
+        return await self.attempt_response(attempt, request)
+
+    async def attempt_response(self, attempt: Attempt, request) -> Response:
         async with attempt.lock:
-            if self.attempts.get(attempt_id) is not attempt:
-                raise RequestError("not_found", 404)
-            if request.method == "POST":
-                await self.submit(attempt, request)
+            try:
+                if (
+                    attempt.terminal_reason is None
+                    and self.attempts.get(attempt.id) is not attempt
+                ):
+                    raise RequestError("not_found", 404)
+                self.ensure_active(attempt)
+                if request.method == "POST":
+                    await self.submit(attempt, request)
+                self.ensure_active(attempt)
+            except AttemptTerminated:
+                await self.terminate(attempt, attempt.terminal_reason)
+                return JSONResponse({"step": "failed", "reason": attempt.terminal_reason})
             result = attempt.result.copy()
             if result["step"] in {"done", "failed"}:
-                self.attempts.pop(attempt_id, None)
+                self.attempts.pop(attempt.id, None)
                 attempt.result = {}
             return JSONResponse(result)
 
     async def submit(self, attempt: Attempt, request) -> None:
         action = request.path_params["action"]
         body = await json_object(request)
+        self.ensure_active(attempt)
         if action == "phone":
             if attempt.result["step"] not in {"qr", "phone", "code"}:
                 raise RequestError("invalid_step", 409)
@@ -210,24 +293,26 @@ class LoginService:
             operation = self.password(attempt, required_text(body, "password"))
         else:
             raise RequestError("invalid_step", 409)
-        try:
-            await asyncio.wait_for(operation, CONNECT_TIMEOUT_SECONDS)
-        except NETWORK_ERRORS:
-            await self.fail(attempt, "telegram_unreachable")
+        await self.run_step(attempt, operation)
 
     async def phone(self, attempt: Attempt, phone: str) -> None:
+        self.ensure_active(attempt)
         attempt.result = {"step": "phone"}
         try:
             sent = await attempt.client.send_code_request(phone)
+            self.ensure_active(attempt)
             attempt.phone = phone
             attempt.phone_code_hash = sent.phone_code_hash
             attempt.result = {"step": "code"}
         except (errors.PhoneNumberInvalidError, errors.PhoneNumberBannedError):
+            self.ensure_active(attempt)
             attempt.result["error"] = "invalid_phone"
         except (errors.FloodWaitError, errors.PhoneNumberFloodError):
+            self.ensure_active(attempt)
             attempt.result["error"] = "flood"
 
     async def code(self, attempt: Attempt, code: str) -> None:
+        self.ensure_active(attempt)
         attempt.result = {"step": "code"}
         try:
             await attempt.client.sign_in(
@@ -237,16 +322,20 @@ class LoginService:
         except errors.SessionPasswordNeededError:
             await self.require_password(attempt)
         except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError):
+            self.ensure_active(attempt)
             attempt.result["error"] = "invalid_code"
         except errors.PhoneCodeExpiredError:
+            self.ensure_active(attempt)
             attempt.result["error"] = "code_expired"
 
     async def password(self, attempt: Attempt, password: str) -> None:
+        self.ensure_active(attempt)
         attempt.result.pop("error", None)
         try:
             await attempt.client.sign_in(password=password)
             await self.complete(attempt)
         except errors.PasswordHashInvalidError:
+            self.ensure_active(attempt)
             attempt.result["error"] = "invalid_password"
 
     async def check(self, request) -> Response:
