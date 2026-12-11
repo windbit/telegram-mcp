@@ -228,7 +228,7 @@ async def test_abandoned_attempt_disconnects_and_forgets_session(
 
 @pytest.mark.parametrize("termination", ["cancelled", "expired"])
 @pytest.mark.parametrize("phase", ["sign_in", "get_me"])
-async def test_termination_interrupts_sign_in_before_it_can_deliver_session(
+async def test_termination_interrupts_completion_before_it_can_deliver_session(
     login_http, telegram, monkeypatch, termination, phase
 ):
     clock = {"now": login.time.monotonic()}
@@ -282,6 +282,7 @@ async def test_cancelled_sign_in_cannot_deliver_a_late_provider_result(
     entered = asyncio.Event()
     release = asyncio.Event()
     interrupted = asyncio.Event()
+    finished = asyncio.Event()
 
     async def cancellation_resistant_sign_in(**kwargs):
         entered.set()
@@ -290,6 +291,8 @@ async def test_cancelled_sign_in_cannot_deliver_a_late_provider_result(
         except asyncio.CancelledError:
             interrupted.set()
             await release.wait()
+        finally:
+            finished.set()
 
     monkeypatch.setattr(telegram, "sign_in", cancellation_resistant_sign_in)
     async with login_http() as client:
@@ -305,12 +308,49 @@ async def test_cancelled_sign_in_cannot_deliver_a_late_provider_result(
             assert response.status_code == 204
             assert interrupted.is_set()
             assert telegram.disconnected
-            release.set()
-            response = await submission
+            response = await asyncio.wait_for(asyncio.shield(submission), 0.5)
             assert response.json() == {"step": "failed", "reason": "cancelled"}
         finally:
             release.set()
             await asyncio.gather(submission, return_exceptions=True)
+            await finished.wait()
+
+
+async def test_remaining_ttl_bounds_a_cancellation_resistant_rpc(
+    login_http, telegram, monkeypatch
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def stalled_sign_in(**kwargs):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(telegram, "sign_in", stalled_sign_in)
+    async with login_http() as client:
+        initial = await begin(client)
+        path = f"/login/{initial['attemptId']}"
+        await client.post(path + "/phone", json={"phone": "+15551234567"})
+        monkeypatch.setattr(login, "ATTEMPT_TTL_SECONDS", 0.2)
+        submission = asyncio.create_task(
+            client.post(path + "/code", json={"code": "private-code"})
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            response = await asyncio.wait_for(asyncio.shield(submission), 1)
+            assert response.json() == {"step": "failed", "reason": "expired"}
+            assert not release.is_set()
+            assert telegram.disconnected
+        finally:
+            release.set()
+            await asyncio.gather(submission, return_exceptions=True)
+            await finished.wait()
 
 
 async def test_sign_in_returning_after_ttl_never_delivers_session(

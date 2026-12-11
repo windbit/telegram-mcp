@@ -53,6 +53,7 @@ class Attempt:
     qr_task: asyncio.Task | None = None
     rpc_task: asyncio.Task | None = None
     terminal_reason: str | None = None
+    terminal_event: asyncio.Event = field(default_factory=asyncio.Event)
     terminal_disconnect: asyncio.Task | None = None
     phone: str | None = None
     phone_code_hash: str | None = None
@@ -89,8 +90,10 @@ class LoginService:
             raise AttemptTerminated
 
     def mark_terminal(self, attempt: Attempt, reason: str) -> None:
-        if attempt.terminal_reason is None:
-            attempt.terminal_reason = reason
+        if attempt.terminal_reason is not None:
+            return
+        attempt.terminal_reason = reason
+        attempt.terminal_event.set()
         attempt.result = {"step": "failed", "reason": attempt.terminal_reason}
         attempt.phone = attempt.phone_code_hash = None
         self.attempts.pop(attempt.id, None)
@@ -100,11 +103,14 @@ class LoginService:
                 task.cancel()
         if attempt.terminal_disconnect is None:
             attempt.terminal_disconnect = asyncio.create_task(disconnect(attempt.client))
-            attempt.terminal_disconnect.add_done_callback(self.cleanup_finished)
+            attempt.terminal_disconnect.add_done_callback(self.background_finished)
 
-    def cleanup_finished(self, task: asyncio.Task) -> None:
-        if not task.cancelled() and task.exception() is not None:
-            logger.error("Telegram login cleanup failed.")
+    def background_finished(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        failure = task.exception()
+        if failure is not None and not isinstance(failure, AttemptTerminated):
+            logger.error("Telegram login operation failed.")
 
     async def terminate(self, attempt: Attempt, reason: str) -> None:
         self.mark_terminal(attempt, reason)
@@ -112,17 +118,32 @@ class LoginService:
 
     async def run_step(self, attempt: Attempt, operation):
         task = asyncio.create_task(operation)
+        task.add_done_callback(self.background_finished)
         attempt.rpc_task = task
+        terminal = asyncio.create_task(attempt.terminal_event.wait())
         try:
             self.ensure_active(attempt)
-            return await asyncio.wait_for(task, self.step_timeout(attempt))
+            # A provider suppressing cancellation must not extend the HTTP deadline.
+            completed, _ = await asyncio.wait(
+                {task, terminal},
+                timeout=self.step_timeout(attempt),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            self.ensure_active(attempt)
+            if task not in completed:
+                await self.fail(attempt, "telegram_unreachable")
+                return None
+            return task.result()
         except (AttemptTerminated, asyncio.CancelledError):
             if attempt.terminal_reason is None:
+                task.cancel()
                 raise
             await self.terminate(attempt, attempt.terminal_reason)
         except NETWORK_ERRORS:
             await self.fail(attempt, "telegram_unreachable")
         finally:
+            terminal.cancel()
+            await asyncio.gather(terminal, return_exceptions=True)
             attempt.rpc_task = None
 
     async def start_qr(self, attempt: Attempt):
@@ -194,15 +215,9 @@ class LoginService:
         attempt.result = {"step": "done", "account": account_details(user), "session": session}
 
     async def fail(self, attempt: Attempt, reason: str) -> None:
-        try:
-            self.ensure_active(attempt)
-            await disconnect(attempt.client)
-            self.ensure_active(attempt)
-        except AttemptTerminated:
-            await self.terminate(attempt, attempt.terminal_reason)
-            return
-        attempt.phone = attempt.phone_code_hash = None
-        attempt.result = {"step": "failed", "reason": reason}
+        if not self.remaining_seconds(attempt):
+            reason = "expired"
+        await self.terminate(attempt, reason)
 
     async def stop_qr(self, attempt: Attempt) -> None:
         task = attempt.qr_task
@@ -285,7 +300,6 @@ class LoginService:
             if attempt.result["step"] not in {"qr", "phone", "code"}:
                 raise RequestError("invalid_step", 409)
             phone = required_text(body, "phone")
-            await self.stop_qr(attempt)
             operation = self.phone(attempt, phone)
         elif action == "code" and attempt.result["step"] == "code":
             operation = self.code(attempt, required_text(body, "code"))
@@ -296,6 +310,8 @@ class LoginService:
         await self.run_step(attempt, operation)
 
     async def phone(self, attempt: Attempt, phone: str) -> None:
+        self.ensure_active(attempt)
+        await self.stop_qr(attempt)
         self.ensure_active(attempt)
         attempt.result = {"step": "phone"}
         try:
