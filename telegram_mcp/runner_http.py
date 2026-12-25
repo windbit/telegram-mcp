@@ -20,9 +20,13 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route
 from mcp.server.transport_security import TransportSecuritySettings
+from telethon.errors import RPCError
+from telethon.tl.functions.messages import SetTypingRequest
+from telethon.tl.types import SendMessageTypingAction
 
 from telegram_mcp import runtime as _runtime
 from telegram_mcp.install_guard import UnsafeInstallationError, assert_safe_distribution
+from telegram_mcp.team_replies import ReplyReader, configure_reply_reader
 from telegram_mcp.thread_events import ThreadOutbox, configure_thread_outbox
 
 try:
@@ -115,7 +119,42 @@ def thread_event_reader(outbox: ThreadOutbox):
     return read_events
 
 
-def _build_app(outbox: ThreadOutbox | None = None):
+def team_reply_reader(replies: ReplyReader):
+    async def read_replies(request: Request):
+        key = request.query_params.get("key")
+        raw_cursor = request.query_params.get("after", "0")
+        if key not in replies:
+            return JSONResponse({"error": "subscription-not-found"}, status_code=404)
+        if not raw_cursor.isascii() or not raw_cursor.isdecimal() or len(raw_cursor) > 18:
+            return JSONResponse({"error": "invalid cursor"}, status_code=400)
+        try:
+            page = await replies.wait_after(key, int(raw_cursor))
+        except (asyncio.TimeoutError, OSError):
+            return JSONResponse({"error": "telegram-unavailable"}, status_code=503)
+        return JSONResponse(page, headers={"Cache-Control": "no-store"})
+
+    return read_replies
+
+
+async def typing(request):
+    """Show «typing…» in a chat; Telegram drops the status by itself after a few seconds."""
+    try:
+        chat_id = int((await request.json())["chat_id"])
+    except (KeyError, TypeError, ValueError):
+        return JSONResponse({"error": "invalid-chat"}, status_code=400)
+    client = _runtime.get_client(None)
+    try:
+        await client(
+            SetTypingRequest(await client.get_input_entity(chat_id), SendMessageTypingAction())
+        )
+    except (ValueError, RPCError):
+        return JSONResponse({"error": "chat-unavailable"}, status_code=404)
+    except OSError:
+        return JSONResponse({"error": "telegram-unavailable"}, status_code=503)
+    return JSONResponse({"ok": True})
+
+
+def _build_app(outbox: ThreadOutbox | None = None, replies: ReplyReader | None = None):
     if outbox is not None and not os.getenv("MCP_AUTH_TOKEN"):
         raise ValueError("Thread events require bearer authentication")
     app = _runtime.mcp.streamable_http_app()
@@ -136,7 +175,10 @@ def _build_app(outbox: ThreadOutbox | None = None):
 
     if outbox is not None:
         app.routes.append(Route("/thread-events", thread_event_reader(outbox), methods=["GET"]))
+    if replies is not None:
+        app.routes.append(Route("/team-replies", team_reply_reader(replies), methods=["GET"]))
     app.routes.append(Route("/healthz", healthz, methods=["GET"]))
+    app.routes.append(Route("/typing", typing, methods=["POST"]))
     app.routes.append(Route("/", root, methods=["GET"]))
     app.routes.append(Route("/files/{file_path:path}", _serve_file, methods=["GET"]))
 
@@ -158,6 +200,7 @@ async def _main_http() -> None:
             f"Starting {len(_runtime.clients)} Telegram client(s) ({labels})...", file=sys.stderr
         )
         outbox = configure_thread_outbox(_runtime.clients, _runtime.is_chat_allowed)
+        replies = configure_reply_reader(_runtime.clients, _runtime.is_chat_allowed)
         await asyncio.gather(
             *(
                 _connect_authorized_client(label, client)
@@ -172,7 +215,7 @@ async def _main_http() -> None:
             await outbox.recover(_runtime.clients[outbox.subscription.account])
 
         _configure_http_settings()
-        app = _build_app(outbox)
+        app = _build_app(outbox, replies)
         settings = _runtime.mcp.settings
         print(
             "Telegram client(s) started "
